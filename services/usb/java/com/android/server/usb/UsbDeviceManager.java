@@ -659,7 +659,7 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
             }
         }
 
-        private void notifyAccessoryModeExit() {
+        protected void notifyAccessoryModeExit() {
             // make sure accessory mode is off
             // and restore default functions
             Slog.d(TAG, "exited USB accessory mode");
@@ -1238,6 +1238,10 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
             return mScreenUnlockedFunctions;
         }
 
+        protected boolean isScreenLocked() {
+            return mScreenLocked;
+        }
+
         /**
          * Dump a functions mask either as proto-enums (if dumping to proto) or a string (if dumping
          * to a print writer)
@@ -1768,8 +1772,13 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
                 case MSG_SET_FUNCTIONS_TIMEOUT:
                     Slog.e(TAG, "Set functions timed out! no reply from usb hal");
                     if (msg.arg1 != 1) {
-                        // Set this since default function may be selected from Developer options
-                        setEnabledFunctions(mScreenUnlockedFunctions, false);
+                        // If the screen is locked, we must not enable default data functions
+                        // on timeout to prevent lock-screen bypass.
+                        if (!isScreenLocked()) {
+                            setEnabledFunctions(mScreenUnlockedFunctions, false);
+                        } else {
+                            setEnabledFunctions(UsbManager.FUNCTION_NONE, false);
+                        }
                     }
                     break;
                 case MSG_GET_CURRENT_USB_FUNCTIONS:
@@ -1791,8 +1800,17 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
                      * Dont force to default when the configuration is already set to default.
                      */
                     if (msg.arg1 != 1) {
-                        // Set this since default function may be selected from Developer options
-                        setEnabledFunctions(mScreenUnlockedFunctions, false);
+                        if (mCurrentFunctions == UsbManager.FUNCTION_ACCESSORY) {
+                            notifyAccessoryModeExit();
+                        } else {
+                            // If the screen is locked, we must not enable default
+                            // data functions on timeout to prevent bypass.
+                            if (!isScreenLocked()) {
+                                setEnabledFunctions(mScreenUnlockedFunctions, false);
+                            } else {
+                                setEnabledFunctions(UsbManager.FUNCTION_NONE, false);
+                            }
+                        }
                     }
                     break;
                 case MSG_GADGET_HAL_REGISTERED:

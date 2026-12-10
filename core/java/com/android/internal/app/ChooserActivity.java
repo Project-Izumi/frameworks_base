@@ -16,6 +16,7 @@
 
 package com.android.internal.app;
 
+import static android.content.ContentProvider.getUriWithoutUserId;
 import static android.content.ContentProvider.getUserIdFromUri;
 
 import static java.lang.annotation.RetentionPolicy.SOURCE;
@@ -30,6 +31,10 @@ import android.annotation.NonNull;
 import android.annotation.Nullable;
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.ActivityTaskManager;
+import android.app.AppGlobals;
+import android.app.IUriGrantsManager;
+import android.app.UriGrantsManager;
 import android.app.prediction.AppPredictionContext;
 import android.app.prediction.AppPredictionManager;
 import android.app.prediction.AppPredictor;
@@ -50,6 +55,7 @@ import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.IPackageManager;
 import android.content.pm.PackageManager;
 import android.content.pm.PackageManager.NameNotFoundException;
 import android.content.pm.ResolveInfo;
@@ -66,6 +72,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.drawable.AnimatedVectorDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.Icon;
 import android.metrics.LogMaker;
 import android.net.Uri;
 import android.os.AsyncTask;
@@ -150,6 +157,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -594,6 +602,14 @@ public class ChooserActivity extends ResolverActivity implements
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        if (Settings.Secure.getIntForUser(getContentResolver(),
+                Settings.Secure.SECURE_FRP_MODE, 0,
+                getUserId()) == 1) {
+            Log.e(TAG, "Sharing disabled due to active FRP lock.");
+            super.onCreate(savedInstanceState);
+            finish();
+            return;
+        }
         final long intentReceivedTime = System.currentTimeMillis();
         getChooserActivityLogger().logSharesheetTriggered();
         // This is the only place this value is being set. Effectively final.
@@ -731,7 +747,11 @@ public class ChooserActivity extends ResolverActivity implements
                     targets = null;
                     break;
                 }
-                targets[i] = (ChooserTarget) pa[i];
+                ChooserTarget chooserTarget = (ChooserTarget) pa[i];
+                if (!hasValidIcon(chooserTarget)) {
+                    chooserTarget = removeIcon(chooserTarget);
+                }
+                targets[i] = chooserTarget;
             }
             mCallerChooserTargets = targets;
         }
@@ -916,27 +936,46 @@ public class ChooserActivity extends ResolverActivity implements
             List<ResolveInfo> rList,
             boolean filterLastUsed) {
         int selectedProfile = findSelectedProfile();
+        UserHandle personalProfileUserHandle = getPersonalProfileUserHandle();
+        UserHandle workProfileUserHandle = getWorkProfileUserHandle();
+        List<Intent> crossProfileIntents = selectedProfile == PROFILE_PERSONAL
+                ? prepareCrossProfileIntents(
+                        getContentResolver(),
+                        getTargetIntent(),
+                        mIntents,
+                        personalProfileUserHandle,
+                        workProfileUserHandle)
+                : prepareCrossProfileIntents(
+                        getContentResolver(),
+                        getTargetIntent(),
+                        mIntents,
+                        workProfileUserHandle,
+                        personalProfileUserHandle);
         ChooserGridAdapter personalAdapter = createChooserGridAdapter(
                 /* context */ this,
-                /* payloadIntents */ mIntents,
+                /* payloadIntents */ selectedProfile == PROFILE_PERSONAL
+                        ? mIntents
+                        : crossProfileIntents,
                 selectedProfile == PROFILE_PERSONAL ? initialIntents : null,
                 rList,
                 filterLastUsed,
-                /* userHandle */ getPersonalProfileUserHandle());
+                /* userHandle */ personalProfileUserHandle);
         ChooserGridAdapter workAdapter = createChooserGridAdapter(
                 /* context */ this,
-                /* payloadIntents */ mIntents,
+                /* payloadIntents */ selectedProfile == PROFILE_WORK
+                        ? mIntents
+                        : crossProfileIntents,
                 selectedProfile == PROFILE_WORK ? initialIntents : null,
                 rList,
                 filterLastUsed,
-                /* userHandle */ getWorkProfileUserHandle());
+                /* userHandle */ workProfileUserHandle);
         return new ChooserMultiProfilePagerAdapter(
                 /* context */ this,
                 personalAdapter,
                 workAdapter,
                 selectedProfile,
-                getPersonalProfileUserHandle(),
-                getWorkProfileUserHandle(),
+                personalProfileUserHandle,
+                workProfileUserHandle,
                 isSendAction(getTargetIntent()), getMaxTargetsPerRow());
     }
 
@@ -4220,5 +4259,112 @@ public class ChooserActivity extends ResolverActivity implements
     @Override
     protected void maybeLogProfileChange() {
         getChooserActivityLogger().logShareheetProfileChanged();
+    }
+
+    private boolean hasValidIcon(ChooserTarget target) {
+        Icon icon = target.getIcon();
+        if (icon == null) {
+            return true;
+        }
+        if (icon.getType() == Icon.TYPE_URI || icon.getType() == Icon.TYPE_URI_ADAPTIVE_BITMAP) {
+            Uri uri = icon.getUri();
+            try {
+                IBinder activityToken = getActivityToken();
+                UriGrantsManager.getService().checkGrantUriPermission_ignoreNonSystem(
+                        ActivityTaskManager.getService().getLaunchedFromUid(activityToken),
+                        getPackageName(),
+                        getUriWithoutUserId(uri),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                        getUserIdFromUri(uri)
+                );
+            } catch (SecurityException | RemoteException e) {
+                Log.e(TAG, "Failed to get URI permission for: " + uri, e);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private IUriGrantsManager getUriGrantsManager() {
+        return UriGrantsManager.getService();
+    }
+
+    private static ChooserTarget removeIcon(ChooserTarget target) {
+        if (target == null) {
+            return null;
+        }
+        return new ChooserTarget(
+                target.getTitle(),
+                null,
+                target.getScore(),
+                target.getComponentName(),
+                target.getIntentExtras());
+    }
+
+    /**
+     * Returns a copy of provided intents with explicit targeting information is removed from each
+     * intent in the list, as well as from its selector {@link Intent#getSelector}. Specifically,
+     * the values that would be returned by {@link Intent#getPackage} and
+     * {@link Intent#getComponent} are cleared for both the main intent and its selector. This
+     * sanitization is performed because explicit intents could otherwise be used to bypass the
+     * device's cross-profile sharing policy settings.
+     */
+    @NonNull
+    @VisibleForTesting
+    public static List<Intent> sanitizePayloadIntents(@NonNull List<Intent> intents) {
+        return sanitizePayloadIntents(intents, intent -> true);
+    }
+
+    /**
+     * Prepares the payload intents for the cross-profile tab. If the target intent can't be
+     * forwarded to the target profile, no intents can be forwarded; otherwise only the target
+     * intent and the alternate intents that can be forwarded are kept, then sanitized.
+     */
+    @NonNull
+    static List<Intent> prepareCrossProfileIntents(@NonNull ContentResolver contentResolver,
+            @NonNull Intent targetIntent, @NonNull List<Intent> intents,
+            @NonNull UserHandle source, @NonNull UserHandle target) {
+        final IPackageManager packageManager = AppGlobals.getPackageManager();
+        if (!isCrossProfileIntent(targetIntent, source.getIdentifier(), target.getIdentifier(),
+                packageManager, contentResolver)) {
+            // If the target intent can't be forwarded, then we can't forward any intents. The
+            // empty collection will be handled by the no cross-profile intents empty state.
+            return new ArrayList<>();
+        }
+        // The first item in the list is the target intent (but it is not necessarily the same
+        // object as the targetIntent passed in to this method). See the ResolverActivity.mIntents
+        // initialization.
+        final Intent firstIntent = intents.isEmpty() ? null : intents.get(0);
+        return sanitizePayloadIntents(intents, intent -> intent == firstIntent
+                || isCrossProfileIntent(intent, source.getIdentifier(), target.getIdentifier(),
+                        packageManager, contentResolver));
+    }
+
+    private static boolean isCrossProfileIntent(@NonNull Intent intent, int sourceUserId,
+            int targetUserId, @NonNull IPackageManager packageManager,
+            @NonNull ContentResolver contentResolver) {
+        return IntentForwarderActivity.canForward(intent, sourceUserId, targetUserId,
+                packageManager, contentResolver) != null;
+    }
+
+    @NonNull
+    private static List<Intent> sanitizePayloadIntents(@NonNull List<Intent> intents,
+            @NonNull Predicate<Intent> predicate) {
+        return intents.stream().filter(intent -> intent == null || predicate.test(intent))
+                .map((intent) -> {
+            if (intent == null) {
+                return null;
+            }
+            Intent sanitized = new Intent(intent);
+            sanitized.setPackage(null);
+            sanitized.setComponent(null);
+            if (sanitized.getSelector() != null) {
+                Intent selector = new Intent(sanitized.getSelector());
+                selector.setPackage(null);
+                selector.setComponent(null);
+                sanitized.setSelector(selector);
+            }
+            return sanitized;
+        }).collect(Collectors.toList());
     }
 }
