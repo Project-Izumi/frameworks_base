@@ -30,7 +30,7 @@ bool create(const uint8_t* exampleClipBuf, int exampleClipBufSize);
 
 // Plays a WAV contained in buf.
 // Should not be called while a clip is still playing.
-bool playClip(const uint8_t* buf, int size);
+bool playClip(const uint8_t* buf, int size, int64_t elapsedNs = 0);
 void setPlaying(bool isPlaying);
 void destroy();
 

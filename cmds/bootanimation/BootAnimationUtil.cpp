@@ -75,6 +75,17 @@ void waitForSurfaceFlinger() {
 }
 
 bool playSoundsAllowed() {
+    // Offline charging and recovery must remain silent even if a vendor starts
+    // bootanimation there. Check both bootloader and legacy init mode names.
+    for (const char* key : {"ro.bootmode", "ro.boot.mode"}) {
+        const std::string mode = android::base::GetProperty(key, "");
+        if (mode == "charger" || mode == "charging" || mode == "recovery") return false;
+    }
+    if (android::base::GetBoolProperty("ro.boot.bootchg", false) ||
+            android::base::GetProperty("ro.boot.bootreason", "") == "recovery" ||
+            android::base::GetBoolProperty("sys.init.userspace_reboot.in_progress", false)) {
+        return false;
+    }
     // Only play sounds for system boots, not runtime restarts.
     if (android::base::GetBoolProperty(BOOT_COMPLETED_PROP_NAME, false)) {
         return false;

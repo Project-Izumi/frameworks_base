@@ -23,6 +23,11 @@
 #include "audioplay.h"
 
 #include <string.h>
+#include <atomic>
+#include <vector>
+
+#include <android-base/properties.h>
+#include <utils/Timers.h>
 
 #include <utils/Log.h>
 #include <utils/threads.h>
@@ -81,12 +86,7 @@ struct ChunkFormat {
     uint16_t bits_per_sample;
 };
 
-// this callback handler is called every time a buffer finishes playing
-void bqPlayerCallback(SLAndroidSimpleBufferQueueItf bq, void *context) {
-    (void)bq;
-    (void)context;
-    audioplay::setPlaying(false);
-}
+// OpenSL ES leaves an exhausted queue silent; only the worker changes player state.
 
 bool hasPlayer() {
     return (engineObject != nullptr && bqPlayerObject != nullptr);
@@ -235,14 +235,6 @@ bool createBufferQueueAudioPlayer(const ChunkFormat* chunkFormat) {
     }
     (void)result;
 
-    // register callback on the buffer queue
-    result = (*bqPlayerBufferQueue)->RegisterCallback(bqPlayerBufferQueue, bqPlayerCallback, nullptr);
-    if (result != SL_RESULT_SUCCESS) {
-        ALOGE("sl bqPlayerBufferQueue RegisterCallback failed with result %d", result);
-        return false;
-    }
-    (void)result;
-
     // get the volume interface
     result = (*bqPlayerObject)->GetInterface(bqPlayerObject, SL_IID_VOLUME, &bqPlayerVolume);
     if (result != SL_RESULT_SUCCESS) {
@@ -342,21 +334,67 @@ bool parseClipBuf(const uint8_t* clipBuf, int clipBufSize, const ChunkFormat** o
     return true;
 }
 
-class InitAudioThread : public Thread {
+// Every OpenSL ES call belongs to this worker. The render thread only submits
+// owned PCM data and cancellation, never waits for audio services or teardown.
+class AudioPlaybackThread : public Thread {
 public:
-    InitAudioThread(uint8_t* exampleAudioData, int exampleAudioLength)
-        : Thread(false),
-          mExampleAudioData(exampleAudioData),
-          mExampleAudioLength(exampleAudioLength) {}
+    AudioPlaybackThread() : Thread(false) {}
+
+    void play(const uint8_t* data, int size) {
+        if (size <= 0 || data == nullptr) return;
+        const nsecs_t started = systemTime(SYSTEM_TIME_MONOTONIC);
+        Mutex::Autolock lock(mLock);
+        if (mStopped.load()) return;
+        mPending.assign(data, data + size);
+        mStarted = started;
+        mChanged.signal();
+    }
+
+    void stop() {
+        Mutex::Autolock lock(mLock);
+        mStopped.store(true);
+        mChanged.signal();
+    }
+
 private:
-    virtual bool threadLoop() {
-        audioplay::create(mExampleAudioData, mExampleAudioLength);
-        // Exit immediately
+    bool threadLoop() override {
+        // Keep the active buffer alive until its player has been destroyed.
+        std::vector<uint8_t> active;
+        while (true) {
+            std::vector<uint8_t> pending;
+            nsecs_t started;
+            {
+                Mutex::Autolock lock(mLock);
+                while (!mStopped.load() && mPending.empty()) mChanged.wait(mLock);
+                if (mStopped.load()) break;
+                pending.swap(mPending);
+                started = mStarted;
+            }
+            audioplay::destroy();
+            active.swap(pending);
+            if (mStopped.load()) break;
+            if (!audioplay::create(active.data(), active.size())) {
+                audioplay::destroy();
+                continue;
+            }
+            // Service initialization may finish after bootanimation has exited.
+            // Never start a late clip, and never make graphics wait for audio.
+            if (mStopped.load() ||
+                    android::base::GetBoolProperty("service.bootanim.exit", false) ||
+                    !playSoundsAllowed()) break;
+            audioplay::playClip(active.data(), active.size(),
+                    systemTime(SYSTEM_TIME_MONOTONIC) - started);
+        }
+        audioplay::setPlaying(false);
+        audioplay::destroy();
         return false;
     }
 
-    uint8_t* mExampleAudioData;
-    int mExampleAudioLength;
+    Mutex mLock;
+    Condition mChanged;
+    std::atomic<bool> mStopped{false};
+    std::vector<uint8_t> mPending;
+    nsecs_t mStarted = 0;
 };
 
 // Typedef to aid readability.
@@ -364,59 +402,41 @@ typedef android::BootAnimation::Animation Animation;
 
 class AudioAnimationCallbacks : public android::BootAnimation::Callbacks {
 public:
-    void init(const Vector<Animation::Part>& parts) override {
-        const Animation::Part* partWithAudio = nullptr;
-        for (const Animation::Part& part : parts) {
-            if (part.audioData != nullptr) {
-                partWithAudio = &part;
-                break;
-            }
-        }
-
-        if (partWithAudio == nullptr) {
-            return;
-        }
-
-        ALOGD("found audio.wav, creating playback engine");
-        // The audioData is used to initialize the audio system. Different data
-        // can be played later for other parts BUT the assumption is that they
-        // will all be the same format and only the format of this audioData
-        // will work correctly.
-        initAudioThread = new InitAudioThread(partWithAudio->audioData,
-                partWithAudio->audioLength);
-        initAudioThread->run("BootAnimation::InitAudioThread", PRIORITY_NORMAL);
-    };
-
     void playPart(int partNumber, const Animation::Part& part, int playNumber) override {
-        // only play audio file the first time we animate the part
-        if (playNumber == 0 && part.audioData && playSoundsAllowed()) {
-            ALOGD("playing clip for part%d, size=%d",
-                  partNumber, part.audioLength);
-            // Block until the audio engine is finished initializing.
-            if (initAudioThread != nullptr) {
-                initAudioThread->join();
+        // Only iteration zero starts audio; a looping animation does not repeat it.
+        if (mStopped || playNumber != 0 || part.audioData == nullptr ||
+                part.audioLength <= 0 || !playSoundsAllowed()) return;
+        if (mThread == nullptr) {
+            mThread = new AudioPlaybackThread();
+            if (mThread->run("BootAudio", PRIORITY_NORMAL) != NO_ERROR) {
+                mThread.clear();
+                return;
             }
-            audioplay::playClip(part.audioData, part.audioLength);
         }
-    };
+        ALOGD("queueing audio for part%d, size=%d", partNumber, part.audioLength);
+        mThread->play(part.audioData, part.audioLength);
+    }
 
     void shutdown() override {
-        // we've finally played everything we're going to play
-        audioplay::setPlaying(false);
-        audioplay::destroy();
-    };
+        mStopped = true;
+        if (mThread != nullptr) {
+            mThread->stop();
+            // Thread's own reference keeps its copied audio alive during cleanup.
+            mThread.clear();
+        }
+    }
+
+    ~AudioAnimationCallbacks() override { shutdown(); }
 
 private:
-    sp<InitAudioThread> initAudioThread = nullptr;
+    bool mStopped = false;
+    sp<AudioPlaybackThread> mThread;
 };
 
 } // namespace
 
 bool create(const uint8_t* exampleClipBuf, int exampleClipBufSize) {
-    if (!createEngine()) {
-        return false;
-    }
-
+    // Reject invalid assets before contacting audio services.
     // Parse the example clip.
     const ChunkFormat* chunkFormat;
     const uint8_t* soundBuf;
@@ -425,6 +445,8 @@ bool create(const uint8_t* exampleClipBuf, int exampleClipBufSize) {
         return false;
     }
 
+    if (!createEngine()) return false;
+
     // Initialize the BufferQueue based on this clip's format.
     if (!createBufferQueueAudioPlayer(chunkFormat)) {
         return false;
@@ -432,12 +454,22 @@ bool create(const uint8_t* exampleClipBuf, int exampleClipBufSize) {
     return true;
 }
 
-bool playClip(const uint8_t* buf, int size) {
+bool playClip(const uint8_t* buf, int size, int64_t elapsedNs) {
     // Parse the WAV header
     const ChunkFormat* chunkFormat;
     if (!parseClipBuf(buf, size, &chunkFormat, &nextBuffer, &nextSize)) {
         return false;
     }
+
+    // Match the animation timeline if audio-service startup took time. Trim only
+    // complete PCM frames; never queue an already elapsed clip or repeat its intro.
+    const uint64_t elapsedFrames = static_cast<uint64_t>(elapsedNs > 0 ? elapsedNs : 0) *
+            chunkFormat->sample_rate / 1000000000ULL;
+    const uint64_t totalFrames = nextSize / chunkFormat->block_align;
+    if (elapsedFrames >= totalFrames) return true;
+    const unsigned skipped = elapsedFrames * chunkFormat->block_align;
+    nextBuffer += skipped;
+    nextSize -= skipped;
 
     if (!hasPlayer()) {
         ALOGD("cannot play clip %p without a player", buf);
