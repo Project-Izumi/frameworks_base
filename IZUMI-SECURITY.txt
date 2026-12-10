@@ -1,0 +1,27 @@
+Izumi Android 11 framework integration
+
+Kasumi baseline: b1ccea09477dd3b222e3453283bfa956957ff7a8
+LineageOS 18.1: d237a6cb5e162a6d945d2e09dbe6b2f0cdf0325d
+Merge: ff5bb40e0935658ceba0c9a0d70cae9dc1ff9992
+
+The merge imports 181 upstream commits, including security backports and
+maintenance changes. It does not establish a complete platform SPL by itself.
+
+Conflict resolutions:
+- KeyguardUpdateMonitor: retain Kasumi face-auth fields; make fingerprint
+  wake/unlock mutable for upstream settings updates and retain upstream
+  initialization through updateFingerprintSettings().
+- ExpandableNotificationRow: retain Kasumi secureContent() redaction and
+  upstream unchanged-layout detection used to suppress unsafe animations.
+- PermissionManagerService: retain the special-runtime-permission hook
+  (currently always false), but gate all restoration on the upstream
+  restorePregrantedPermissions argument. Clearing one's own application data
+  must not restore user-revoked pregranted permissions (bug 339109116).
+
+Upstream microG signingInfo support is retained. This is not unrestricted
+signature spoofing for arbitrary applications.
+
+Validation so far: source review and git diff --check only. Android build,
+permission-reset regression tests, lockscreen redaction tests and device
+validation remain pending. Kernel and proprietary component security coverage
+must be assessed separately; no new SPL is claimed here.
