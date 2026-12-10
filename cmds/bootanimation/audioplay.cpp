@@ -259,34 +259,57 @@ bool createBufferQueueAudioPlayer(const ChunkFormat* chunkFormat) {
 
 bool parseClipBuf(const uint8_t* clipBuf, int clipBufSize, const ChunkFormat** oChunkFormat,
                   const uint8_t** oSoundBuf, unsigned* oSoundBufSize) {
+    if (clipBuf == nullptr || clipBufSize < static_cast<int>(sizeof(RiffWaveHeader))) {
+        return false;
+    }
     *oSoundBuf = clipBuf;
     *oSoundBufSize = clipBufSize;
     *oChunkFormat = nullptr;
-    const RiffWaveHeader* wavHeader = (const RiffWaveHeader*)*oSoundBuf;
+    RiffWaveHeader header;
+    memcpy(&header, clipBuf, sizeof(header));
+    const RiffWaveHeader* wavHeader = &header;
     if (*oSoundBufSize < sizeof(*wavHeader) || (wavHeader->riff_id != ID_RIFF) ||
         (wavHeader->wave_id != ID_WAVE)) {
         ALOGE("Error: audio file is not a riff/wave file\n");
         return false;
     }
+    if (header.riff_sz < 4 || header.riff_sz > static_cast<unsigned>(clipBufSize) - 8) {
+        return false;
+    }
+    *oSoundBufSize = header.riff_sz + 8;
     *oSoundBuf += sizeof(*wavHeader);
     *oSoundBufSize -= sizeof(*wavHeader);
 
     while (true) {
-        const ChunkHeader* chunkHeader = (const ChunkHeader*)*oSoundBuf;
+        ChunkHeader chunk;
+        const ChunkHeader* chunkHeader = &chunk;
         if (*oSoundBufSize < sizeof(*chunkHeader)) {
             ALOGE("EOF reading chunk headers");
             return false;
         }
+        memcpy(&chunk, *oSoundBuf, sizeof(chunk));
 
         *oSoundBuf += sizeof(*chunkHeader);
         *oSoundBufSize -= sizeof(*chunkHeader);
+        if (chunk.sz > *oSoundBufSize) {
+            return false;
+        }
+        // RIFF chunks are padded to an even number of bytes.
+        const unsigned padding = chunk.sz & 1;
+        if (padding > *oSoundBufSize - chunk.sz) {
+            return false;
+        }
 
         bool endLoop = false;
         switch (chunkHeader->id) {
             case ID_FMT:
+                if (*oChunkFormat != nullptr || chunk.sz < sizeof(ChunkFormat) ||
+                    reinterpret_cast<uintptr_t>(*oSoundBuf) % alignof(ChunkFormat) != 0) {
+                    return false;
+                }
                 *oChunkFormat = (const ChunkFormat*)*oSoundBuf;
-                *oSoundBuf += chunkHeader->sz;
-                *oSoundBufSize -= chunkHeader->sz;
+                *oSoundBuf += chunkHeader->sz + padding;
+                *oSoundBufSize -= chunkHeader->sz + padding;
                 break;
             case ID_DATA:
                 /* Stop looking for chunks */
@@ -295,8 +318,8 @@ bool parseClipBuf(const uint8_t* clipBuf, int clipBufSize, const ChunkFormat** o
                 break;
             default:
                 /* Unknown chunk, skip bytes */
-                *oSoundBuf += chunkHeader->sz;
-                *oSoundBufSize -= chunkHeader->sz;
+                *oSoundBuf += chunkHeader->sz + padding;
+                *oSoundBufSize -= chunkHeader->sz + padding;
         }
         if (endLoop) {
             break;
@@ -305,6 +328,15 @@ bool parseClipBuf(const uint8_t* clipBuf, int clipBufSize, const ChunkFormat** o
 
     if (*oChunkFormat == nullptr) {
         ALOGE("format not found in WAV file");
+        return false;
+    }
+    const ChunkFormat& format = **oChunkFormat;
+    if (format.audio_format != 1 || format.bits_per_sample != 16 ||
+        (format.num_channels != 1 && format.num_channels != 2) ||
+        (format.sample_rate != 44100 && format.sample_rate != 48000) ||
+        format.block_align != format.num_channels * 2 ||
+        format.byte_rate != format.sample_rate * format.block_align ||
+        *oSoundBufSize == 0 || *oSoundBufSize % format.block_align != 0) {
         return false;
     }
     return true;
