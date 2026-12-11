@@ -157,6 +157,13 @@ final class ColorFade implements ScreenStateAnimator {
         mDisplayWidth = displayInfo.getNaturalWidth();
         mDisplayHeight = displayInfo.getNaturalHeight();
 
+        // A fade uses only a ColorLayer and its alpha; it has no EGL producer.
+        // Adapted from AOSP android-12.0.0_r1's MODE_FADE preparation path.
+        if (mMode == MODE_FADE) {
+            mPrepared = createSurface();
+            return mPrepared;
+        }
+
         // Prepare the surface for drawing.
         if (!(createSurface() && createEglContext() && createEglSurface() &&
               captureScreenshotTextureAndSetViewport())) {
@@ -604,8 +611,10 @@ final class ColorFade implements ScreenStateAnimator {
 
             t.setLayerStack(mSurfaceControl, mDisplayLayerStack);
             t.setWindowCrop(mSurfaceControl, mDisplayWidth, mDisplayHeight);
-            mSurface = new Surface();
-            mSurface.copyFrom(mSurfaceControl);
+            if (mMode != MODE_FADE) {
+                mSurface = new Surface();
+                mSurface.copyFrom(mSurfaceControl);
+            }
 
             mSurfaceLayout = new NaturalSurfaceLayout(mDisplayManagerInternal,
                     mDisplayId, mSurfaceControl);
@@ -653,7 +662,10 @@ final class ColorFade implements ScreenStateAnimator {
             mSurfaceLayout.dispose();
             mSurfaceLayout = null;
             new Transaction().remove(mSurfaceControl).apply();
-            mSurface.release();
+            if (mSurface != null) {
+                mSurface.release();
+                mSurface = null;
+            }
             mSurfaceControl = null;
             mSurfaceVisible = false;
             mSurfaceAlpha = 0f;
