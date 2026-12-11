@@ -358,8 +358,19 @@ Result<EGLSurface, EGLint> EglManager::createSurface(EGLNativeWindowType window,
 
     EGLSurface surface = eglCreateWindowSurface(
             mEglDisplay, wideColorGamut ? mEglConfigWideGamut : mEglConfig, window, attribs);
+    // Izumi: legacy EGL drivers can reject the explicit LINEAR colorspace
+    // attribute. An attribute-free surface has the same default linear behavior.
+    // Retry only this specific failure; never discard a wide-gamut request.
     if (surface == EGL_NO_SURFACE) {
-        return Error<EGLint>{eglGetError()};
+        EGLint error = eglGetError();
+        if (error == EGL_BAD_ATTRIBUTE && !wideColorGamut &&
+            attribs[0] == EGL_GL_COLORSPACE_KHR && attribs[1] == EGL_GL_COLORSPACE_LINEAR_KHR) {
+            ALOGW("Retrying legacy linear EGL surface after EGL_BAD_ATTRIBUTE");
+            const EGLint legacyAttribs[] = {EGL_NONE};
+            surface = eglCreateWindowSurface(mEglDisplay, mEglConfig, window, legacyAttribs);
+            if (surface == EGL_NO_SURFACE) error = eglGetError();
+        }
+        if (surface == EGL_NO_SURFACE) return Error<EGLint>{error};
     }
 
     if (mSwapBehavior != SwapBehavior::Preserved) {
